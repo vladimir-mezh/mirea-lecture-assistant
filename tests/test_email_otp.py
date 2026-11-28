@@ -267,6 +267,7 @@ class FakeMailbox:
         self.searches = []
         self.commands = []
         self.header_uid_after_literal = False
+        self.uid_next = None
 
     def __call__(self, *_args, **_kwargs):
         return self
@@ -286,6 +287,9 @@ class FakeMailbox:
             return "NO", [b"no such folder"]
         self.selected = name
         return "OK", [str(len(self.folders[name])).encode()]
+
+    def response(self, code):
+        return code, [self.uid_next] if code == "UIDNEXT" else [None]
 
     def uid(self, command, *args):
         self.commands.append((command, *args))
@@ -372,6 +376,7 @@ def test_a_standard_login_subject_uses_one_imap_request_and_matches_the_challeng
         )
         for uid, value, tag in [(41, "012345", "A2"), (42, "654321", "B3")]
     ]
+    letters.append((43, raw_letter("From: other@example.com\nSubject: Your sign-in code")))
     mailbox = FakeMailbox({"INBOX": letters})
     mailbox.header_uid_after_literal = uid_after_literal
     mailbox.select("INBOX", readonly=True)
@@ -392,7 +397,7 @@ def test_a_standard_login_subject_uses_one_imap_request_and_matches_the_challeng
 
     assert result == "012345"
     assert result.tag == "A2"
-    assert checked == {("INBOX", b"41"), ("INBOX", b"42")}
+    assert checked == {("INBOX", b"41"), ("INBOX", b"42"), ("INBOX", b"43")}
     assert mailbox.commands == [("fetch", "41:70", "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")]
 
 
@@ -410,6 +415,7 @@ def test_full_scan_refreshes_gmail_and_reads_a_code_before_searching_other_folde
         selections.append((name, readonly))
         if name == "INBOX":
             mailbox.folders["INBOX"] = [(41, letter)]
+            mailbox.uid_next = b"42"
         return original(name, readonly=readonly)
 
     monkeypatch.setattr(mailbox, "select", refresh)
@@ -428,6 +434,36 @@ def test_full_scan_refreshes_gmail_and_reads_a_code_before_searching_other_folde
     assert result == "012345"
     assert selections == [("INBOX", True)]
     assert mailbox.commands == [("fetch", "41:70", "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")]
+
+
+@pytest.mark.parametrize("full_scan", [False, True])
+def test_gmail_skips_fetch_when_inbox_has_not_changed(full_scan):
+    now = datetime.now(UTC)
+    spam_code = raw_letter(
+        f"From: sso@mirea.ru\nSubject: 123456 - sign-in code\nDate: {rfc_date(now)}"
+    )
+    mailbox = FakeMailbox({"INBOX": [], "Spam": [(10, spam_code)]})
+    mailbox.uid_next = b"41"
+
+    result = ImapOtpReader()._poll(
+        mailbox,
+        ["INBOX", "Spam"] if full_scan else ["INBOX"],
+        now,
+        40,
+        set(),
+        {},
+        sign_in_only=True,
+        prefer_inbox_headers=True,
+        full_inbox_scan=full_scan,
+    )
+
+    if full_scan:
+        assert result == "123456"
+        assert [folder for folder, _ in mailbox.searches] == ["Spam"]
+        assert mailbox.commands[-1] == ("fetch", b"10", "(BODY.PEEK[])")
+    else:
+        assert result is None
+        assert mailbox.commands == []
 
 
 def test_a_code_only_in_the_body_uses_the_full_message_without_another_search():

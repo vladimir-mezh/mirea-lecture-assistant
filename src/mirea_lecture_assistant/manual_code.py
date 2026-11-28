@@ -37,7 +37,7 @@ FALLBACK_POLL_SECONDS = 60
 # Some IMAP servers make a delivered letter searchable before sending EXISTS.
 # Check on the existing connection while a real sign-in is waiting for mail.
 ACTIVE_POLL_SECONDS = 0.5
-GMAIL_ACTIVE_POLL_SECONDS = 0.25
+GMAIL_ACTIVE_POLL_SECONDS = 0.15
 ACTIVE_FULL_SCAN_EVERY = 5
 # After a failure the connection is opened again later, and later still if it keeps failing.
 RECONNECT_SECONDS = (30, 120, 600)

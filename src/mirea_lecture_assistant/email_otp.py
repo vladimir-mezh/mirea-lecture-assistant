@@ -308,18 +308,23 @@ def tags_agree(page_tag: str | None, code: str) -> bool:
     return not (page_tag and letter_tag and page_tag.upper() != letter_tag.upper())
 
 
-def _mirea_subject_code(raw_header: bytes) -> Code | None:
-    """Read the code directly only from MIREA SSO's standard subject."""
+def _from_mirea(subject: str, sender: str) -> bool:
+    return any(marker in f"{subject} {sender}".casefold() for marker in MIREA_MARKERS)
+
+
+def _otp_header_candidate(raw_header: bytes) -> tuple[Code | None, bool]:
+    """Read MIREA SSO's standard subject and identify other MIREA letters."""
     message = email.message_from_bytes(raw_header)
-    senders = message.get_all("From", [])
-    subjects = message.get_all("Subject", [])
-    if len(senders) != 1 or len(subjects) != 1:
-        return None
-    if parseaddr(_decode_header(senders[0]))[1].casefold() != "sso@mirea.ru":
-        return None
-    subject = " ".join(_decode_header(subjects[0]).split())
-    match = MIREA_OTP_SUBJECT.fullmatch(subject)
-    return _tagged(match[1], match[2].upper()) if match else None
+    subject = _decode_header(message.get("Subject"))
+    sender = _decode_header(message.get("From"))
+    if not _from_mirea(subject, sender):
+        return None, False
+    if len(message.get_all("From", [])) != 1 or len(message.get_all("Subject", [])) != 1:
+        return None, True
+    if parseaddr(sender)[1].casefold() != "sso@mirea.ru":
+        return None, True
+    match = MIREA_OTP_SUBJECT.fullmatch(" ".join(subject.split()))
+    return (_tagged(match[1], match[2].upper()) if match else None), True
 
 
 def _otp_candidate(
@@ -351,7 +356,7 @@ def _otp_candidate(
 
     subject = _decode_header(message.get("Subject"))
     sender = _decode_header(message.get("From"))
-    from_mirea = any(marker in f"{subject} {sender}".casefold() for marker in MIREA_MARKERS)
+    from_mirea = _from_mirea(subject, sender)
     body = _message_text(message)
     combined = f"{subject}\n{body}"
     about_sign_in = bool(SIGN_IN_LETTER.search(combined))
@@ -529,6 +534,10 @@ class ImapOtpReader:
                 status, _ = mailbox.select("INBOX", readonly=True)
                 if status != "OK":
                     raise RuntimeError("Не удалось открыть входящие письма")
+                # EXAMINE already tells us whether there is any UID beyond the snapshot.
+                _, next_uids = mailbox.response("UIDNEXT")
+                if next_uids and next_uids[-1] == str(after_uid + 1).encode("ascii"):
+                    return
                 select_folder = False
             headers = self._next_inbox_headers(mailbox, after_uid)
             if headers is not None:
@@ -574,10 +583,13 @@ class ImapOtpReader:
                     continue
                 if header is not None:
                     try:
-                        code = _mirea_subject_code(header)
+                        code, from_mirea = _otp_header_candidate(header)
                     except (LookupError, MessageError, ValueError):
-                        # The normal parser still gets a chance after bad MIME.
-                        code = None
+                        # Malformed headers need the full parser.
+                        code, from_mirea = None, True
+                    if not from_mirea and not accept_foreign:
+                        checked.add(key)
+                        continue
                     if code is not None:
                         checked.add(key)
                         if tags_agree(tag, code):
