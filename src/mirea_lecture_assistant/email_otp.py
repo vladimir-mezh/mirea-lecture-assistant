@@ -6,6 +6,7 @@ import imaplib
 import logging
 import re
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -511,6 +512,34 @@ class ImapOtpReader:
             return None  # a busy mailbox may have newer UIDs beyond the window
         return dict(sorted(headers.items(), key=lambda item: int(item[0]), reverse=True))
 
+    def _message_candidates(
+        self,
+        mailbox,
+        folder: str,
+        not_before: datetime,
+        after_uid: int | None,
+        *,
+        select_folder: bool,
+        prefer_headers: bool,
+        full_inbox_scan: bool,
+    ) -> Iterator[tuple[bytes, bytes | None]]:
+        """Try the header window first, with a wider search on scheduled scans."""
+        if prefer_headers and after_uid is not None:
+            if select_folder:
+                status, _ = mailbox.select("INBOX", readonly=True)
+                if status != "OK":
+                    raise RuntimeError("Не удалось открыть входящие письма")
+                select_folder = False
+            headers = self._next_inbox_headers(mailbox, after_uid)
+            if headers is not None:
+                yield from headers.items()
+                if not full_inbox_scan:
+                    return
+        for uid in self._new_uids(
+            mailbox, folder, not_before, after_uid, select_folder=select_folder
+        ):
+            yield uid, None
+
     def _poll(
         self,
         mailbox,
@@ -525,36 +554,27 @@ class ImapOtpReader:
         tag: str | None = None,
         inbox_selected: bool = False,
         prefer_inbox_headers: bool = False,
+        full_inbox_scan: bool = False,
     ) -> str | None:
         for folder in folders:
             # A UID snapshot only exists for the inbox; UIDs differ per folder.
             folder_after = after_uid if folder == "INBOX" else None
-            headers = None
-            if (
-                sign_in_only
-                and prefer_inbox_headers
-                and inbox_selected
-                and folder_after is not None
-            ):
-                headers = self._next_inbox_headers(mailbox, folder_after)
-            uids = (
-                self._new_uids(
-                    mailbox,
-                    folder,
-                    not_before,
-                    folder_after,
-                    select_folder=not (folder == "INBOX" and inbox_selected),
-                )
-                if headers is None
-                else headers
+            candidates = self._message_candidates(
+                mailbox,
+                folder,
+                not_before,
+                folder_after,
+                select_folder=not (folder == "INBOX" and inbox_selected),
+                prefer_headers=sign_in_only and prefer_inbox_headers,
+                full_inbox_scan=full_inbox_scan,
             )
-            for uid in uids:
+            for uid, header in candidates:
                 key = (folder, uid)
                 if key in checked:
                     continue
-                if headers is not None:
+                if header is not None:
                     try:
-                        code = _mirea_subject_code(headers[uid])
+                        code = _mirea_subject_code(header)
                     except (LookupError, MessageError, ValueError):
                         # The normal parser still gets a chance after bad MIME.
                         code = None

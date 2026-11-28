@@ -166,13 +166,19 @@ def test_the_watcher_reports_each_new_code_once_and_sleeps_in_idle(monkeypatch):
             ["INBOX"],
             True,
             False,
-            {"sign_in_only": True, "inbox_selected": False, "prefer_inbox_headers": False},
+            {
+                "sign_in_only": True,
+                "inbox_selected": False,
+                "prefer_inbox_headers": False,
+                "full_inbox_scan": False,
+            },
         )
         for call in calls
     )
 
 
-def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkeypatch):
+@pytest.mark.parametrize("domain", ["gmail.com", "yandex.ru"])
+def test_watcher_checks_inbox_and_junk_when_idle_has_no_push(monkeypatch, domain):
     waiting = threading.Event()
     found, delays, searches = [], [], []
     mailbox = IdleServer([])
@@ -190,9 +196,10 @@ def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkey
             *_args,
             inbox_selected=False,
             prefer_inbox_headers=False,
+            full_inbox_scan=False,
             **_kwargs,
         ):
-            searches.append((folders, inbox_selected, prefer_inbox_headers))
+            searches.append((folders, inbox_selected, prefer_inbox_headers, full_inbox_scan))
             if waiting.is_set() and "Spam" in folders:
                 return "123456"
 
@@ -211,7 +218,7 @@ def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkey
     monkeypatch.setattr(manual_code, "_junk_folders", lambda _m: ["Spam"])
     monkeypatch.setattr(manual_code, "idle_wait", idle)
     watcher = manual_code.CodeWatcher(
-        EmailAccount("me@gmail.com", "app-password"),
+        EmailAccount(f"me@{domain}", "app-password"),
         delivered,
         reader=Reader(),
         fast_mail_check_needed=waiting.is_set,
@@ -222,11 +229,13 @@ def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkey
 
     assert found == ["123456"]
     fast_passes = manual_code.ACTIVE_FULL_SCAN_EVERY - 1
-    assert delays == [manual_code.ACTIVE_POLL_SECONDS] * fast_passes
+    gmail = domain == "gmail.com"
+    interval = manual_code.GMAIL_ACTIVE_POLL_SECONDS if gmail else manual_code.ACTIVE_POLL_SECONDS
+    assert delays == [interval] * fast_passes
     assert searches == [
-        (["INBOX", "Spam"], False, False),
-        *[(["INBOX"], True, True)] * fast_passes,
-        (["INBOX", "Spam"], False, False),
+        (["INBOX", "Spam"], False, False, False),
+        *[(["INBOX"], not gmail, gmail, False)] * fast_passes,
+        (["INBOX", "Spam"], False, gmail, gmail),
     ]
 
 

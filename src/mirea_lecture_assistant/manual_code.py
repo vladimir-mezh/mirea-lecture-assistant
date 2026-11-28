@@ -37,6 +37,7 @@ FALLBACK_POLL_SECONDS = 60
 # Some IMAP servers make a delivered letter searchable before sending EXISTS.
 # Check on the existing connection while a real sign-in is waiting for mail.
 ACTIVE_POLL_SECONDS = 0.5
+GMAIL_ACTIVE_POLL_SECONDS = 0.25
 ACTIVE_FULL_SCAN_EVERY = 5
 # After a failure the connection is opened again later, and later still if it keeps failing.
 RECONNECT_SECONDS = (30, 120, 600)
@@ -117,14 +118,16 @@ class CodeWatcher:
                     fast_pass = 0
                     inbox_selected = False
                     while not self._stop.is_set():
-                        if self.fast_mail_check_needed():
-                            # Most code letters arrive in INBOX. Check junk periodically,
-                            # without switching folders for every fast check.
+                        active = self.fast_mail_check_needed()
+                        if active:
+                            # Most code letters arrive in INBOX. Check junk periodically.
                             fast_pass = (fast_pass + 1) % ACTIVE_FULL_SCAN_EVERY
                         else:
                             fast_pass = 0
                         scan_folders = inbox_folders if fast_pass else folders
-                        reuse_inbox = inbox_selected and bool(fast_pass)
+                        # Gmail can keep serving the old mailbox view until EXAMINE.
+                        refresh_gmail_inbox = active and self.account.provider == "gmail"
+                        reuse_inbox = inbox_selected and bool(fast_pass) and not refresh_gmail_inbox
                         search_started = time.perf_counter()
                         code = self.reader._poll(
                             mailbox,
@@ -136,7 +139,8 @@ class CodeWatcher:
                             False,
                             sign_in_only=True,
                             inbox_selected=reuse_inbox,
-                            prefer_inbox_headers=reuse_inbox and self.account.provider == "gmail",
+                            prefer_inbox_headers=refresh_gmail_inbox,
+                            full_inbox_scan=refresh_gmail_inbox and not fast_pass,
                         )
                         inbox_selected = len(scan_folders) == 1
                         # Letters below the newest one seen need no second look.
@@ -152,7 +156,11 @@ class CodeWatcher:
                             self.on_code(code)
                             continue  # another new letter may be waiting
                         if self.fast_mail_check_needed():
-                            self._stop.wait(ACTIVE_POLL_SECONDS)
+                            self._stop.wait(
+                                GMAIL_ACTIVE_POLL_SECONDS
+                                if refresh_gmail_inbox
+                                else ACTIVE_POLL_SECONDS
+                            )
                         elif idle:
                             if not inbox_selected:
                                 status, _ = mailbox.select("INBOX", readonly=True)

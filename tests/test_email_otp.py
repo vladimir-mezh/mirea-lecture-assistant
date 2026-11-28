@@ -396,6 +396,40 @@ def test_a_standard_login_subject_uses_one_imap_request_and_matches_the_challeng
     assert mailbox.commands == [("fetch", "41:70", "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")]
 
 
+def test_full_scan_refreshes_gmail_and_reads_a_code_before_searching_other_folders(monkeypatch):
+    now = datetime.now(UTC)
+    mailbox = FakeMailbox({"INBOX": [], "Spam": []})
+    mailbox.select("INBOX", readonly=True)
+    original = mailbox.select
+    selections = []
+    letter = raw_letter(
+        "From: sso@mirea.ru\nSubject: 012345 – ваш код #A2 для входа в учетную запись РТУ МИРЭА"
+    )
+
+    def refresh(name, readonly=False):
+        selections.append((name, readonly))
+        if name == "INBOX":
+            mailbox.folders["INBOX"] = [(41, letter)]
+        return original(name, readonly=readonly)
+
+    monkeypatch.setattr(mailbox, "select", refresh)
+    result = ImapOtpReader()._poll(
+        mailbox,
+        ["INBOX", "Spam"],
+        now,
+        40,
+        set(),
+        {},
+        sign_in_only=True,
+        prefer_inbox_headers=True,
+        full_inbox_scan=True,
+    )
+
+    assert result == "012345"
+    assert selections == [("INBOX", True)]
+    assert mailbox.commands == [("fetch", "41:70", "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")]
+
+
 def test_a_code_only_in_the_body_uses_the_full_message_without_another_search():
     now = datetime.now(UTC)
     letter = raw_letter(
@@ -448,7 +482,20 @@ def test_a_large_uid_gap_is_still_found_by_the_periodic_full_scan():
         is None
     )
     assert checked == set()
-    assert reader._poll(mailbox, ["INBOX"], now, 40, checked, {}, sign_in_only=True) == "123456"
+    assert (
+        reader._poll(
+            mailbox,
+            ["INBOX"],
+            now,
+            40,
+            checked,
+            {},
+            sign_in_only=True,
+            prefer_inbox_headers=True,
+            full_inbox_scan=True,
+        )
+        == "123456"
+    )
     assert mailbox.searches == [("INBOX", ("UID 41:*",))]
 
 
