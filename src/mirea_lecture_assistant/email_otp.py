@@ -422,14 +422,17 @@ class ImapOtpReader:
             ) from exc
 
     @staticmethod
-    def _new_uids(mailbox, folder: str, not_before: datetime, after_uid: int | None) -> list[bytes]:
+    def _new_uids(
+        mailbox, folder: str, not_before: datetime, after_uid: int | None, *, select_folder=True
+    ) -> list[bytes]:
         """UIDs worth reading in one folder, newest first."""
-        name = folder if folder == "INBOX" else _quote_mailbox(folder)
-        status, _ = mailbox.select(name, readonly=True)
-        if status != "OK":
-            if folder == "INBOX":
-                raise RuntimeError("Не удалось открыть входящие письма")
-            return []
+        if select_folder:
+            name = folder if folder == "INBOX" else _quote_mailbox(folder)
+            status, _ = mailbox.select(name, readonly=True)
+            if status != "OK":
+                if folder == "INBOX":
+                    raise RuntimeError("Не удалось открыть входящие письма")
+                return []
         if after_uid is not None:
             # Only letters that arrived after the snapshot, not the whole mailbox.
             status, data = mailbox.uid("search", None, f"UID {after_uid + 1}:*")
@@ -455,11 +458,18 @@ class ImapOtpReader:
         *,
         sign_in_only: bool = False,
         tag: str | None = None,
+        inbox_selected: bool = False,
     ) -> str | None:
         for folder in folders:
             # A UID snapshot only exists for the inbox; UIDs differ per folder.
             folder_after = after_uid if folder == "INBOX" else None
-            for uid in self._new_uids(mailbox, folder, not_before, folder_after):
+            for uid in self._new_uids(
+                mailbox,
+                folder,
+                not_before,
+                folder_after,
+                select_folder=not (folder == "INBOX" and inbox_selected),
+            ):
                 key = (folder, uid)
                 if key in checked:
                     continue

@@ -160,24 +160,27 @@ def test_the_watcher_reports_each_new_code_once_and_sleeps_in_idle(monkeypatch):
     assert found == ["111111", "222222"]
     assert idles == [manual_code.IDLE_REFRESH_SECONDS] * 3  # no polling loop in between
     # Only letters about signing in: never a deadline reminder of the СДО.
-    assert all(call == (["INBOX"], True, False, {"sign_in_only": True}) for call in calls)
+    assert all(
+        call == (["INBOX"], True, False, {"sign_in_only": True, "inbox_selected": False})
+        for call in calls
+    )
 
 
-def test_watcher_searches_a_quiet_inbox_again_during_a_browser_sign_in(monkeypatch):
+def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkeypatch):
     waiting = threading.Event()
-    found, delays = [], []
+    found, delays, searches = [], [], []
     mailbox = IdleServer([])
     mailbox.capabilities = ("IDLE",)
     mailbox.select = lambda *_args, **_kwargs: ("OK", [b"2"])
 
     class Reader:
-        polls = iter([None, None, "123456"])
-
         def latest_uid(self, _account):
             return 40
 
-        def _poll(self, *_args, **_kwargs):
-            return next(self.polls, None)
+        def _poll(self, _mailbox, folders, *_args, inbox_selected=False, **_kwargs):
+            searches.append((folders, inbox_selected))
+            if waiting.is_set() and "Spam" in folders:
+                return "123456"
 
     def idle(server, seconds, stop, *, wake):
         assert not wake()
@@ -191,7 +194,7 @@ def test_watcher_searches_a_quiet_inbox_again_during_a_browser_sign_in(monkeypat
     monkeypatch.setattr(
         manual_code, "_authenticated_mailbox", lambda _a: contextlib.nullcontext(mailbox)
     )
-    monkeypatch.setattr(manual_code, "_junk_folders", lambda _m: [])
+    monkeypatch.setattr(manual_code, "_junk_folders", lambda _m: ["Spam"])
     monkeypatch.setattr(manual_code, "idle_wait", idle)
     watcher = manual_code.CodeWatcher(
         EmailAccount("me@gmail.com", "app-password"),
@@ -204,7 +207,13 @@ def test_watcher_searches_a_quiet_inbox_again_during_a_browser_sign_in(monkeypat
     watcher._run()
 
     assert found == ["123456"]
-    assert delays == [manual_code.ACTIVE_POLL_SECONDS]
+    fast_passes = manual_code.ACTIVE_FULL_SCAN_EVERY - 1
+    assert delays == [manual_code.ACTIVE_POLL_SECONDS] * fast_passes
+    assert searches == [
+        (["INBOX", "Spam"], False),
+        *[(["INBOX"], True)] * fast_passes,
+        (["INBOX", "Spam"], False),
+    ]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the Windows clipboard itself")

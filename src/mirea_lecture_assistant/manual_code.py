@@ -36,7 +36,8 @@ IDLE_REFRESH_SECONDS = 5 * 60
 FALLBACK_POLL_SECONDS = 60
 # Some IMAP servers make a delivered letter searchable before sending EXISTS.
 # Check on the existing connection while a real sign-in is waiting for mail.
-ACTIVE_POLL_SECONDS = 1
+ACTIVE_POLL_SECONDS = 0.5
+ACTIVE_FULL_SCAN_EVERY = 5
 # After a failure the connection is opened again later, and later still if it keeps failing.
 RECONNECT_SECONDS = (30, 120, 600)
 # A wrong mailbox password is not retried every few seconds.
@@ -108,34 +109,54 @@ class CodeWatcher:
                 if after_uid is None:
                     after_uid = self.reader.latest_uid(self.account)
                 with _authenticated_mailbox(self.account) as mailbox:
-                    folders = ["INBOX", *_junk_folders(mailbox)]
+                    inbox_folders = ["INBOX"]
+                    folders = inbox_folders + _junk_folders(mailbox)
                     idle = "IDLE" in getattr(mailbox, "capabilities", ())
                     log.info("manual_code_watcher_connected idle=%s", idle)
                     failures = 0
+                    fast_pass = 0
+                    inbox_selected = False
                     while not self._stop.is_set():
+                        if self.fast_mail_check_needed():
+                            # Most code letters arrive in INBOX. Check junk periodically,
+                            # without switching folders for every fast check.
+                            fast_pass = (fast_pass + 1) % ACTIVE_FULL_SCAN_EVERY
+                        else:
+                            fast_pass = 0
+                        scan_folders = inbox_folders if fast_pass else folders
+                        search_started = time.perf_counter()
                         code = self.reader._poll(
                             mailbox,
-                            folders,
+                            scan_folders,
                             started,
                             after_uid,
                             checked,
                             {},
                             False,
                             sign_in_only=True,
+                            inbox_selected=inbox_selected and bool(fast_pass),
                         )
+                        inbox_selected = len(scan_folders) == 1
                         # Letters below the newest one seen need no second look.
                         inbox = [int(uid) for folder, uid in checked if folder == "INBOX"]
                         if inbox:
                             after_uid = max(after_uid, *inbox)
                             checked = {key for key in checked if key[0] != "INBOX"}
                         if code and not self._stop.is_set():
-                            log.info("manual_code_letter_found")
+                            log.info(
+                                "manual_code_letter_found search_ms=%d",
+                                round((time.perf_counter() - search_started) * 1000),
+                            )
                             self.on_code(code)
                             continue  # another new letter may be waiting
                         if self.fast_mail_check_needed():
                             self._stop.wait(ACTIVE_POLL_SECONDS)
                         elif idle:
-                            mailbox.select("INBOX", readonly=True)
+                            if not inbox_selected:
+                                status, _ = mailbox.select("INBOX", readonly=True)
+                                if status != "OK":
+                                    raise RuntimeError("Не удалось открыть входящие письма")
+                                inbox_selected = True
                             idle_wait(
                                 mailbox,
                                 IDLE_REFRESH_SECONDS,
@@ -196,7 +217,7 @@ def idle_wait(
     changed = False
     try:
         while not stop.is_set() and not wake() and time.monotonic() < deadline:
-            if not ready(mailbox.sock, 1.0):
+            if not ready(mailbox.sock, ACTIVE_POLL_SECONDS):
                 continue
             line = mailbox.readline()
             if not line:

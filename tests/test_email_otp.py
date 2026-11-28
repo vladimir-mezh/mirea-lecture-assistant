@@ -320,6 +320,23 @@ def rfc_date(moment: datetime) -> str:
     return moment.strftime("%a, %d %b %Y %H:%M:%S +0000")
 
 
+def test_search_can_read_a_new_code_without_reselecting_the_inbox(monkeypatch):
+    now = datetime.now(UTC)
+    letter = raw_letter(
+        f"From: sso@mirea.ru\nSubject: 123456 - sign-in code\nDate: {rfc_date(now)}"
+    )
+    mailbox = FakeMailbox({"INBOX": [(41, letter)]})
+    mailbox.select("INBOX", readonly=True)
+
+    def unexpected_select(*_args, **_kwargs):
+        pytest.fail("the inbox is already selected")
+
+    monkeypatch.setattr(mailbox, "select", unexpected_select)
+    result = ImapOtpReader()._poll(mailbox, ["INBOX"], now, 40, set(), {}, inbox_selected=True)
+    assert result == "123456"
+    assert mailbox.searches == [("INBOX", ("UID 41:*",))]
+
+
 def test_letter_with_raw_8bit_header_or_unknown_charset_does_not_break_parsing():
     now = datetime.now(UTC)
     raw_subject = raw_letter(
