@@ -929,7 +929,14 @@ class MainWindow(QMainWindow):
             return
         if account is None:
             return
-        self.code_watcher = manual_code.CodeWatcher(account, self.code_signals.arrived.emit)
+        fast_mail_check_needed = (
+            self.code_bridge.fast_mail_check_needed
+            if self.db.get_setting("type_manual_codes", True)
+            else lambda: False
+        )
+        self.code_watcher = manual_code.CodeWatcher(
+            account, self.code_signals.arrived.emit, fast_mail_check_needed=fast_mail_check_needed
+        )
         self.code_watcher.start()
 
     def _manual_code_arrived(self, code: str):

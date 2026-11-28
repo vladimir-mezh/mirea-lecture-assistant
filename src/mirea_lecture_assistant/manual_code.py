@@ -29,12 +29,14 @@ from .email_otp import (
 
 log = logging.getLogger(__name__)
 
-# The server tells about a new letter itself (IMAP IDLE): no polling, no traffic
-# while nothing arrives. IDLE is renewed this often, as servers drop a silent one
-# after 10-30 minutes; spam folders, which IDLE does not watch, are read then too.
+# While nobody is signing in, let the server announce changes using IDLE. The
+# refresh also checks junk folders, which are not watched by the INBOX IDLE.
 IDLE_REFRESH_SECONDS = 5 * 60
 # A server without IDLE is read this often instead.
 FALLBACK_POLL_SECONDS = 60
+# Some IMAP servers make a delivered letter searchable before sending EXISTS.
+# Check on the existing connection while a real sign-in is waiting for mail.
+ACTIVE_POLL_SECONDS = 1
 # After a failure the connection is opened again later, and later still if it keeps failing.
 RECONNECT_SECONDS = (30, 120, 600)
 # A wrong mailbox password is not retried every few seconds.
@@ -65,10 +67,18 @@ MIREA_TITLE_MARKERS = ("mirea", "мирэа")
 class CodeWatcher:
     """Reports each new MIREA code letter once, from a thread of its own."""
 
-    def __init__(self, account: EmailAccount, on_code, reader: ImapOtpReader | None = None):
+    def __init__(
+        self,
+        account: EmailAccount,
+        on_code,
+        reader: ImapOtpReader | None = None,
+        *,
+        fast_mail_check_needed=lambda: False,
+    ):
         self.account = account.normalized()
         self.on_code = on_code
         self.reader = reader or ImapOtpReader()
+        self.fast_mail_check_needed = fast_mail_check_needed
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -122,11 +132,18 @@ class CodeWatcher:
                             log.info("manual_code_letter_found")
                             self.on_code(code)
                             continue  # another new letter may be waiting
-                        if idle:
+                        if self.fast_mail_check_needed():
+                            self._stop.wait(ACTIVE_POLL_SECONDS)
+                        elif idle:
                             mailbox.select("INBOX", readonly=True)
-                            idle_wait(mailbox, IDLE_REFRESH_SECONDS, self._stop)
+                            idle_wait(
+                                mailbox,
+                                IDLE_REFRESH_SECONDS,
+                                self._stop,
+                                wake=self.fast_mail_check_needed,
+                            )
                         else:
-                            self._stop.wait(FALLBACK_POLL_SECONDS)
+                            self._wait_without_idle()
             except Exception as exc:  # noqa: BLE001 - the watcher must outlive any mailbox error
                 if self._stop.is_set():
                     return
@@ -146,6 +163,13 @@ class CodeWatcher:
                 )
                 self._stop.wait(pause)
 
+    def _wait_without_idle(self) -> None:
+        deadline = time.monotonic() + FALLBACK_POLL_SECONDS
+        while not self.fast_mail_check_needed():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._stop.wait(min(remaining, ACTIVE_POLL_SECONDS)):
+                return
+
 
 def _socket_ready(sock, timeout: float) -> bool:
     # Bytes TLS has decrypted already are not visible to select().
@@ -155,12 +179,13 @@ def _socket_ready(sock, timeout: float) -> bool:
     return bool(readable)
 
 
-def idle_wait(mailbox, seconds: float, stop: threading.Event, ready=_socket_ready) -> bool:
-    """IMAP IDLE (RFC 2177): sleep until the server reports a change, or ``seconds`` pass.
+def idle_wait(
+    mailbox, seconds: float, stop: threading.Event, ready=_socket_ready, *, wake=lambda: False
+) -> bool:
+    """Sleep in IMAP IDLE until a change, a browser wake-up or a timeout.
 
-    Python 3.12's imaplib has no IDLE, so the few lines are spoken here. The thread
-    sleeps in select(); it wakes once a second only to notice ``stop``. Returns
-    True when the server reported something (a new letter, usually).
+    A browser wake-up finishes IDLE with DONE before the caller can issue a
+    search on the same connection. Returns True for a server change.
     """
     tag = mailbox._new_tag()
     mailbox.send(tag + b" IDLE\r\n")
@@ -170,7 +195,7 @@ def idle_wait(mailbox, seconds: float, stop: threading.Event, ready=_socket_read
     deadline = time.monotonic() + seconds
     changed = False
     try:
-        while not stop.is_set() and time.monotonic() < deadline:
+        while not stop.is_set() and not wake() and time.monotonic() < deadline:
             if not ready(mailbox.sock, 1.0):
                 continue
             line = mailbox.readline()

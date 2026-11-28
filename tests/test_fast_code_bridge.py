@@ -35,6 +35,30 @@ def poll(bridge, key, tag=None):
     return bridge.request("/poll", key, origin=ORIGIN, tag=tag)
 
 
+def test_browser_mail_request_is_bounded_and_ends_after_delivery(bridge, monkeypatch):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    assert not bridge.fast_mail_check_needed()
+
+    bridge.request("/prepare-mail", A, origin=ORIGIN)
+    assert bridge.fast_mail_check_needed()
+    clock[0] += 6
+    assert not bridge.fast_mail_check_needed()  # a failed password submit has no OTP form
+
+    watch(bridge, B, "A2")
+    assert bridge.fast_mail_check_needed()
+    clock[0] += 41
+    watch(bridge, B, "A2")  # the same page can keep its watcher, not the fast mail burst
+    assert not bridge.fast_mail_check_needed()
+
+    bridge.request("/prepare-mail", A, origin=ORIGIN)
+    assert bridge.fast_mail_check_needed()
+    bridge.publish(tagged("A2"))
+    receipt = poll(bridge, B, "A2")["receipt"]
+    assert bridge.request("/ack", B, receipt, ORIGIN)["accepted"]
+    assert not bridge.fast_mail_check_needed()
+
+
 def test_unique_matching_mark_is_not_blocked_by_another_login_tab(bridge):
     watch(bridge, A, "OLD")
     watch(bridge, B, "A2")

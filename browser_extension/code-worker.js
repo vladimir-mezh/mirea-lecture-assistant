@@ -69,9 +69,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const url = new URL(sender.url || 'about:blank');
   if (!isSignInPage(url)) return;
   if (message.type === 'mirea-prepare') {
-    // A press can precede a document navigation. Warm the worker and read the
-    // pairing so the next document can register as soon as its OTP field exists.
-    bridgeConfig().then(() => respond?.({}), () => respond?.({}));
+    // The mailbox may already contain the letter even if IMAP IDLE is silent.
+    request('/prepare-mail', '0'.repeat(64)).then(() => respond?.({}), () => respond?.({}));
     return true;
   }
   if (typeof message.nonce !== 'string' || !message.nonce || message.nonce.length > 64) return;

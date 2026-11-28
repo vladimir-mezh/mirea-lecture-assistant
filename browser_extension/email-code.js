@@ -9,6 +9,7 @@
   const onSignInPage = () => location.origin === SSO_ORIGIN &&
     [AUTH_PATH, ENTRY_PATH].includes(location.pathname);
   let nonce = '', field = null, requestedAt = 0, askedTag = '', lastPing = 0;
+  let preparedChallenge = null;
   let observer = null, timer = null, stopped = false, leaving = false, lastPrepared = 0;
   const connected = !!globalThis.chrome?.runtime?.id;
   const codeTag = text => {
@@ -67,6 +68,12 @@
       lastPing = now;
       const attempt = nonce;
       send({type: 'mirea-watch', nonce, tag}, () => { if (nonce === attempt) lastPing = 0; });
+    }
+    // A code screen can also be opened without seeing a credential submit.
+    // Renewing the same watch never asks the mailbox to poll faster.
+    if (tag !== preparedChallenge) {
+      preparedChallenge = tag;
+      prepare();
     }
   };
   const listener = (message, _sender, respond) => {

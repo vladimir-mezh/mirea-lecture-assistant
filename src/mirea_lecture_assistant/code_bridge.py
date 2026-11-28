@@ -21,6 +21,9 @@ from .email_otp import tags_agree
 
 log = logging.getLogger(__name__)
 
+MAIL_CHECK_WINDOW_SECONDS = 45
+MAIL_FORM_GRACE_SECONDS = 5
+
 
 class CodeBridge:
     def __init__(self, delivered=lambda: None, signed_in=lambda: None):
@@ -35,6 +38,7 @@ class CodeBridge:
         self.token = secrets.token_urlsafe(32)
         self.condition = threading.Condition()
         self.watchers: dict[str, float] = {}
+        self.mail_requested_at: float | None = None
         self.pending: tuple[str, str, float, str | None] | None = None
         self.server: ThreadingHTTPServer | None = None
         self.stopped = False
@@ -147,6 +151,7 @@ class CodeBridge:
     def clear(self):
         with self.condition:
             self.pending = None
+            self.mail_requested_at = None
             if self.expiry_timer:
                 self.expiry_timer.cancel()
                 self.expiry_timer = None
@@ -182,9 +187,27 @@ class CodeBridge:
                 return bool(live), None
             return True, self.watcher_tags.get(live[0])
 
+    def fast_mail_check_needed(self) -> bool:
+        """A forced IMAP check is useful only around an actual browser sign-in."""
+        with self.condition:
+            if self.mail_requested_at is None:
+                return False
+            now = time.monotonic()
+            age = now - self.mail_requested_at
+            return age < MAIL_CHECK_WINDOW_SECONDS and (
+                age < MAIL_FORM_GRACE_SECONDS
+                or any(seen > now - 45 for seen in self.watchers.values())
+            )
+
     def request(self, path: str, key: str, receipt=None, origin="", *, tag=None):
         watcher = origin + ":" + key
         with self.condition:
+            if path == "/prepare-mail":
+                if not self.stopped:
+                    if not self.fast_mail_check_needed():
+                        log.info("manual_code_fast_mail_requested")
+                    self.mail_requested_at = time.monotonic()
+                return {}
             if path == "/watch":
                 if self.stopped:
                     return {"watching": False}
@@ -213,6 +236,8 @@ class CodeBridge:
                     self.pending = None
                     self.watchers.pop(watcher, None)
                     self.watcher_tags.pop(watcher, None)
+                    if not self.watchers:
+                        self.mail_requested_at = None
                     self.filled[watcher] = time.monotonic()
                     self.acknowledged[watcher] = receipt
                     log.info(
@@ -287,6 +312,7 @@ class CodeBridge:
         with self.condition:
             self.stopped = True
             self.pending = None
+            self.mail_requested_at = None
             if self.expiry_timer:
                 self.expiry_timer.cancel()
                 self.expiry_timer = None

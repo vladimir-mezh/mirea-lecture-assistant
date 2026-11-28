@@ -122,7 +122,7 @@ test('a challenge changed before the mutation callback cannot receive the old co
   assert.equal(p.message({type: 'mirea-fill', nonce, code: '123456'}).filled, false);
   p.watch();
   assert(p.sent.some(message => message.type === 'mirea-unwatch' && message.nonce === nonce));
-  assert.equal(p.sent.at(-1).tag, 'A2');
+  assert.equal(p.sent.filter(message => message.type === 'mirea-watch').at(-1).tag, 'A2');
 });
 test('worker delivers to the original tab, not the currently active one', async () => {
   let listener;

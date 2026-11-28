@@ -75,6 +75,21 @@ def test_stopping_ends_the_wait():
     assert server.sent[-1] == b"DONE\r\n"
 
 
+def test_a_browser_waiting_for_mail_can_interrupt_a_silent_idle():
+    server = IdleServer([])
+    browser_waiting = threading.Event()
+
+    def ready(_sock, _timeout):
+        browser_waiting.set()
+        return False
+
+    assert not manual_code.idle_wait(
+        server, 300, threading.Event(), ready=ready, wake=browser_waiting.is_set
+    )
+    assert server.sent == [b"A001 IDLE\r\n", b"DONE\r\n"]
+    assert server.replies == []
+
+
 def test_a_server_without_idle_is_reported():
     with pytest.raises(imaplib.IMAP4.error):
         manual_code.idle_wait(IdleServer([], accept=False), 300, threading.Event())
@@ -127,7 +142,8 @@ def test_the_watcher_reports_each_new_code_once_and_sleeps_in_idle(monkeypatch):
 
     idles = []
 
-    def idle(_mailbox, seconds, stop):
+    def idle(_mailbox, seconds, stop, *, wake):
+        assert not wake()
         idles.append(seconds)
         if len(idles) == 3:
             watcher.stop()
@@ -145,6 +161,50 @@ def test_the_watcher_reports_each_new_code_once_and_sleeps_in_idle(monkeypatch):
     assert idles == [manual_code.IDLE_REFRESH_SECONDS] * 3  # no polling loop in between
     # Only letters about signing in: never a deadline reminder of the СДО.
     assert all(call == (["INBOX"], True, False, {"sign_in_only": True}) for call in calls)
+
+
+def test_watcher_searches_a_quiet_inbox_again_during_a_browser_sign_in(monkeypatch):
+    waiting = threading.Event()
+    found, delays = [], []
+    mailbox = IdleServer([])
+    mailbox.capabilities = ("IDLE",)
+    mailbox.select = lambda *_args, **_kwargs: ("OK", [b"2"])
+
+    class Reader:
+        polls = iter([None, None, "123456"])
+
+        def latest_uid(self, _account):
+            return 40
+
+        def _poll(self, *_args, **_kwargs):
+            return next(self.polls, None)
+
+    def idle(server, seconds, stop, *, wake):
+        assert not wake()
+        waiting.set()
+        return False  # no EXISTS was received
+
+    def delivered(code):
+        found.append(code)
+        watcher.stop()
+
+    monkeypatch.setattr(
+        manual_code, "_authenticated_mailbox", lambda _a: contextlib.nullcontext(mailbox)
+    )
+    monkeypatch.setattr(manual_code, "_junk_folders", lambda _m: [])
+    monkeypatch.setattr(manual_code, "idle_wait", idle)
+    watcher = manual_code.CodeWatcher(
+        EmailAccount("me@gmail.com", "app-password"),
+        delivered,
+        reader=Reader(),
+        fast_mail_check_needed=waiting.is_set,
+    )
+    monkeypatch.setattr(watcher._stop, "wait", delays.append)
+
+    watcher._run()
+
+    assert found == ["123456"]
+    assert delays == [manual_code.ACTIVE_POLL_SECONDS]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the Windows clipboard itself")

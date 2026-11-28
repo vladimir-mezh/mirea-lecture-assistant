@@ -145,11 +145,11 @@ test('a late loading event does not cancel an already listening code form', asyn
   assert.equal(h.fills.length, 1);
 });
 
-test('preparing a verified navigation loads pairing once without registering a waiter', async () => {
+test('a verified navigation wakes the mail watcher without registering a code field', async () => {
   const h = harness(() => ({code: '123456', receipt: 'r'}));
   h.prepare(7);
-  await until(() => h.configReads() === 1);
-  assert.deepEqual(h.calls, []);
+  await until(() => h.calls.some(call => call.route === '/prepare-mail'));
+  assert.deepEqual(h.calls.map(call => call.route), ['/prepare-mail']);
   h.watch(7, 'current', 'A2');
   await until(() => h.calls.some(call => call.route === '/ack'));
   assert.equal(h.configReads(), 1);
