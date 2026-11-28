@@ -12,9 +12,13 @@ function lifecycle() {
     storage: {local: {get: async () => ({}), set: async () => {}}}};
 }
 
-function page(origin = 'https://sso.mirea.ru', fieldName = 'emailCode') {
+const SSO = 'https://sso.mirea.ru';
+const AUTH = '/realms/mirea/login-actions/authenticate';
+
+function page(origin = SSO, fieldName = 'emailCode', options = {}) {
   let listener, watch;
   const listeners = new Set();
+  const documentListeners = new Map();
   const sent = [];
   class Input {
     constructor() { this.name = fieldName; this._value = ''; this.events = []; }
@@ -23,13 +27,28 @@ function page(origin = 'https://sso.mirea.ru', fieldName = 'emailCode') {
     dispatchEvent(event) { this.events.push(event.type); }
   }
   const input = new Input();
-  input.form = {querySelector: () => input};
+  const form = {
+    id: options.formId ?? 'kc-otp-login-form',
+    method: 'post', action: options.action ?? SSO + AUTH, innerText: options.prompt ?? '',
+    matches: () => false,
+    querySelector: selector => {
+      if (selector === 'input[name="password"]') return fieldName === 'password' ? input : null;
+      if (selector.includes('one-time-code')) return fieldName === 'otp' ? input : null;
+      return fieldName === 'emailCode' ? input : null;
+    },
+  };
+  input.form = form;
   const context = {
-    location: {origin, pathname: '/realms/mirea/login-actions/authenticate'},
-    crypto: webcrypto, HTMLInputElement: Input, Event,
+    location: {origin, pathname: options.pathname ?? AUTH},
+    crypto: webcrypto, HTMLInputElement: Input, Event, URL,
     Date, setInterval: () => {}, clearInterval() {}, queueMicrotask,
     MutationObserver: class {constructor(callback) {watch = callback;} observe() {} disconnect() {}},
-    document: {documentElement: {}, querySelector: () => input},
+    document: {
+      addEventListener: (type, handler) => documentListeners.set(type, handler),
+      removeEventListener: type => documentListeners.delete(type),
+      querySelector: selector => selector.includes('#kc-otp-login-form') && form.id === 'kc-otp-login-form'
+        ? form : form.querySelector(selector),
+    },
     chrome: {runtime: {
       sendMessage: message => {sent.push(message); return Promise.resolve();},
       onMessage: {addListener: callback => {listener = callback; listeners.add(callback);},
@@ -39,6 +58,7 @@ function page(origin = 'https://sso.mirea.ru', fieldName = 'emailCode') {
   vm.runInNewContext(source('email-code.js'), context);
   const message = value => {let response; listener(value, {}, r => {response = r;}); return response;};
   return {input, sent, message, watch, context, listeners,
+    interaction: (type, event) => documentListeners.get(type)(event),
     rerun: () => vm.runInNewContext(source('email-code.js'), context)};
 }
 
@@ -53,7 +73,30 @@ test('inactive browser tab receives code only in the explicit email field', () =
 });
 test('chat origin and password field never receive a code', () => {
   assert.equal(page('https://discord.com').sent.length, 0);
-  assert.equal(page('https://sso.mirea.ru', 'password').sent.length, 0);
+  assert.equal(page(SSO, 'password').sent.length, 0);
+  assert.equal(page(SSO, 'emailCode', {action: 'https://example.invalid/'}).sent.length, 0);
+});
+
+test('a renamed field is accepted only when the prompt identifies an email challenge', () => {
+  const p = page(SSO, 'otp', {prompt: 'Введите код (#B3), отправленный на почту.'});
+  const request = p.sent[0];
+  assert.equal(request.tag, 'B3');
+  assert.equal(p.message({type: 'mirea-fill', nonce: request.nonce, code: '123456'}).filled, true);
+  assert.equal(page(SSO, 'otp', {prompt: 'Введите код (#B3) из приложения.'}).sent.length, 0);
+  assert.equal(page(SSO, 'otp', {prompt: 'Введите код, отправленный на почту.'}).sent.length, 0);
+});
+
+test('credential submission prewarms the worker without requesting a code', () => {
+  const p = page(SSO, 'password', {
+    formId: 'kc-form-login', pathname: '/realms/mirea/protocol/openid-connect/auth',
+  });
+  const form = p.input.form;
+  p.interaction('submit', {target: form, isTrusted: false});
+  assert.equal(p.sent.length, 0);
+  p.interaction('submit', {target: form, isTrusted: true});
+  p.interaction('click', {isTrusted: true, target: {closest: () => ({form, type: 'submit'})}});
+  assert.deepEqual(Array.from(p.sent, message => message.type), ['mirea-prepare']);
+  assert.deepEqual(Object.keys(p.sent[0]), ['type']);
 });
 test('stale challenge and nonempty input are never overwritten', () => {
   const p = page(), nonce = p.sent[0].nonce;

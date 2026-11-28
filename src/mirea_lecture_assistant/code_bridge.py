@@ -42,6 +42,7 @@ class CodeBridge:
         # The extension says hello every minute while its browser runs.
         self.extension_seen: float | None = None
         self.extension_browser = ""
+        self.extension_versions: dict[str, str] = {}
 
     def start(self):
         bridge = self
@@ -74,7 +75,7 @@ class CodeBridge:
                         self.send_error(400)
                         return
                     if self.path == "/hello":
-                        bridge.greet(self.headers.get("User-Agent", ""))
+                        bridge.greet(self.headers.get("User-Agent", ""), data.get("version"))
                         result = {}
                     else:
                         tag = data.get("tag")
@@ -108,9 +109,18 @@ class CodeBridge:
     def port(self):
         return self.server.server_port if self.server else 0
 
-    def greet(self, user_agent: str) -> None:
-        self.extension_browser = browser_name(user_agent)
-        self.extension_seen = time.time()
+    def greet(self, user_agent: str, version: object = None) -> None:
+        browser = browser_name(user_agent)
+        if not isinstance(version, str) or not re.fullmatch(
+            r"[0-9]{1,3}(\.[0-9]{1,3}){1,3}", version
+        ):
+            version = ""
+        with self.condition:
+            if version and self.extension_versions.get(browser) != version:
+                log.info("manual_code_extension_connected browser=%s version=%s", browser, version)
+                self.extension_versions[browser] = version
+            self.extension_browser = browser
+            self.extension_seen = time.time()
 
     def prepare_extension(self, source: Path, target: Path):
         shutil.copytree(source, target, dirs_exist_ok=True)

@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import pytest
+
 from mirea_lecture_assistant import supervisor
 
 ACCESS_VIOLATION = 0xC0000005
+
+
+@pytest.fixture(autouse=True)
+def isolated_supervisor_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(supervisor, "data_dir", lambda: tmp_path)
 
 
 def test_watchdog_exit_logging_never_lazily_imports_the_replaced_archive(tmp_path, monkeypatch):
@@ -15,7 +22,6 @@ def test_watchdog_exit_logging_never_lazily_imports_the_replaced_archive(tmp_pat
             raise RuntimeError("attempted import from replaced archive")
         return original(name, *args, **kwargs)
 
-    monkeypatch.setattr(supervisor, "data_dir", lambda: tmp_path)
     monkeypatch.setattr(builtins, "__import__", guarded)
     supervisor._log("app_ended code=0")
     assert "app_ended code=0" in (tmp_path / "logs" / "supervisor.log").read_text()

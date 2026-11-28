@@ -1,22 +1,57 @@
 // Code delivery never depends on which tab/window currently has keyboard focus.
 const active = new Map(); // One current form per tab, not one task per old nonce.
+const SSO_ORIGIN = 'https://sso.mirea.ru';
+const AUTH_PATH = '/realms/mirea/login-actions/authenticate';
+const ENTRY_PATH = '/realms/mirea/protocol/openid-connect/auth';
+const isSignInPage = url => url.origin === SSO_ORIGIN &&
+  [AUTH_PATH, ENTRY_PATH].includes(url.pathname);
+const CONFIG_LIFETIME_MS = 3000;
+let configRead = null, configReadAt = 0;
+
 chrome.tabs.onRemoved?.addListener(tabId => active.get(tabId)?.controller.abort());
 chrome.tabs.onUpdated?.addListener((tabId, change) => {
-  if (change.url || change.status === 'loading') active.get(tabId)?.controller.abort();
+  const session = active.get(tabId);
+  // "loading" can arrive after the new document has already registered its form.
+  if (session && change.url && change.url !== session.url) session.controller.abort();
 });
-async function request(path, watch, receipt, tag, signal) {
-  const config = await (await fetch(chrome.runtime.getURL('bridge-config.json'),
-    {cache: 'no-store'})).json();
-  if (!config.port || !config.token) throw new Error('Bridge not paired');
-  const response = await fetch(`http://127.0.0.1:${config.port}${path}`, {
-    method: 'POST', headers: {'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.token}`},
-    body: JSON.stringify({watch, receipt, tag}),
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(path === '/poll' ? 25000 : 2000)]) :
-      AbortSignal.timeout(path === '/poll' ? 25000 : 2000),
+
+function bridgeConfig() {
+  if (configRead && Date.now() - configReadAt < CONFIG_LIFETIME_MS) return configRead;
+  configReadAt = Date.now();
+  const pending = fetch(chrome.runtime.getURL('bridge-config.json'), {
+    cache: 'no-store', signal: AbortSignal.timeout(2000),
+  }).then(response => response.json()).then(config => {
+    if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535 ||
+        typeof config.token !== 'string' || !config.token) throw new Error('Bridge not paired');
+    return config;
+  }).catch(error => {
+    if (configRead === pending) configRead = null;
+    throw error;
   });
-  if (!response.ok) throw new Error('Bridge unavailable');
-  return response.json();
+  configRead = pending;
+  return pending;
+}
+
+async function request(path, watch, receipt, tag, signal) {
+  const pending = bridgeConfig();
+  try {
+    const config = await pending;
+    const timeout = AbortSignal.timeout(path === '/poll' ? 25000 : 2000);
+    const body = {watch, receipt, tag};
+    if (path === '/hello') body.version = chrome.runtime.getManifest().version;
+    const response = await fetch(`http://127.0.0.1:${config.port}${path}`, {
+      method: 'POST', redirect: 'error',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${config.token}`},
+      body: JSON.stringify(body),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!response.ok) throw new Error('Bridge unavailable');
+    return await response.json();
+  } catch (error) {
+    // The app may have restarted and issued a new port and key.
+    if (!signal?.aborted && configRead === pending) configRead = null;
+    throw error;
+  }
 }
 async function leftCodeForm(tabId) {
   for (let i = 0; i < 30; i++) {
@@ -24,15 +59,21 @@ async function leftCodeForm(tabId) {
     let tab;
     try { tab = await chrome.tabs.get(tabId); } catch (_) { return false; }
     // No URL: the tab moved on to a site this extension has no access to (Пульс, СДО).
-    if (!tab.url || !tab.url.includes('/login-actions/authenticate')) return true;
+    if (!tab.url || !isSignInPage(new URL(tab.url))) return true;
   }
   return false;
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (!['mirea-watch', 'mirea-unwatch'].includes(message.type) || sender.frameId !== 0 || !sender.tab) return;
+  if (!['mirea-prepare', 'mirea-watch', 'mirea-unwatch'].includes(message.type) ||
+      sender.frameId !== 0 || !sender.tab) return;
   const url = new URL(sender.url || 'about:blank');
-  if (url.origin !== 'https://sso.mirea.ru' ||
-      !url.pathname.includes('/login-actions/authenticate')) return;
+  if (!isSignInPage(url)) return;
+  if (message.type === 'mirea-prepare') {
+    // A press can precede a document navigation. Warm the worker and read the
+    // pairing so the next document can register as soon as its OTP field exists.
+    bridgeConfig().then(() => respond?.({}), () => respond?.({}));
+    return true;
+  }
   if (typeof message.nonce !== 'string' || !message.nonce || message.nonce.length > 64) return;
   const existing = active.get(sender.tab.id);
   if (message.type === 'mirea-unwatch') {
@@ -43,7 +84,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     respond?.({watching: true}); return;
   }
   existing?.controller.abort();
-  const session = {nonce: message.nonce, controller: new AbortController()};
+  const session = {nonce: message.nonce, url: sender.url, controller: new AbortController()};
+  const target = sender.documentId ? {documentId: sender.documentId} : {frameId: 0};
   active.set(sender.tab.id, session);
   respond?.({watching: true});
   const id = `${sender.tab.id}:${message.nonce}`;
@@ -59,7 +101,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       while (Date.now() < deadline && !signal.aborted) {
        try {
         const probe = await chrome.tabs.sendMessage(sender.tab.id,
-          {type: 'mirea-probe', nonce: message.nonce}, {frameId: 0});
+          {type: 'mirea-probe', nonce: message.nonce}, target);
         if (!probe?.ready) break;
         // Fast registration is independent of the long-held response waiting for mail.
         const registered = await request('/watch', watch, undefined, tag, signal);
@@ -69,15 +111,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         failures = 0;
         if (result.code) {
           const filled = await chrome.tabs.sendMessage(sender.tab.id,
-            {type: 'mirea-fill', nonce: message.nonce, code: result.code}, {frameId: 0});
+            {type: 'mirea-fill', nonce: message.nonce, code: result.code}, target);
           if (filled?.filled) {
             // Filling is never repeated just because the receipt response was lost.
             for (let attempt = 0; attempt < 3; attempt++) {
               try {
-                await request('/ack', watch, result.receipt, undefined, signal);
+                // The SSO can navigate immediately after the confirmed input.
+                await request('/ack', watch, result.receipt);
                 break;
               } catch (_) {
-                if (signal.aborted) break;
                 await new Promise(resolve => setTimeout(resolve, 100));
               }
             }
@@ -98,7 +140,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       try { await request('/cancel', watch); } catch (_) {}
       if (active.get(sender.tab.id) === session) active.delete(sender.tab.id);
       try { await chrome.tabs.sendMessage(sender.tab.id,
-        {type: 'mirea-watch-ended', nonce: message.nonce}, {frameId: 0}); } catch (_) {}
+        {type: 'mirea-watch-ended', nonce: message.nonce}, target); } catch (_) {}
     }
   })();
 });

@@ -11,14 +11,21 @@ async function until(predicate) {
   for (let i = 0; i < 200 && !predicate(); i++) await delay(5);
   assert(predicate(), 'worker did not complete within one second');
 }
-function harness(poll, acknowledge = () => ({accepted: true})) {
-  let listener, removed;
+function harness(poll, acknowledge = () => ({accepted: true}), {navigateOnFill = false} = {}) {
+  let listener, removed, updated, configReads = 0;
   const ready = new Map(), calls = [], fills = [];
+  const frame = (id, phase = 'login-actions/authenticate') => ({
+    frameId: 0, tab: {id}, documentId: `document-${id}`, url: `https://sso.mirea.ru/realms/mirea/${phase}`,
+  });
   const context = {
     crypto: webcrypto, TextEncoder, Uint8Array, URL, Date, AbortSignal, AbortController,
     setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 5)),
     fetch: async (url, options) => {
-      if (url === 'extension:config') return {json: async () => ({port: 1, token: 'test-pairing'})};
+      options.signal?.throwIfAborted();
+      if (url === 'extension:config') {
+        configReads++;
+        return {json: async () => ({port: 1, token: 'test-pairing'})};
+      }
       const route = new URL(url).pathname, body = JSON.parse(options.body);
       calls.push({route, body});
       const result = route === '/poll' ? await poll(body, options.signal) :
@@ -33,11 +40,15 @@ function harness(poll, acknowledge = () => ({accepted: true})) {
         onInstalled: {addListener() {}}, onStartup: {addListener() {}}},
       tabs: {
         onRemoved: {addListener: fn => {removed = fn;}},
+        onUpdated: {addListener: fn => {updated = fn;}},
         sendMessage: async (tab, message) => {
           const matches = ready.get(tab) === message.nonce;
           if (message.type === 'mirea-probe') return {ready: matches};
           if (message.type === 'mirea-fill') {
-            if (matches) fills.push({tab, nonce: message.nonce});
+            if (matches) {
+              fills.push({tab, nonce: message.nonce});
+              if (navigateOnFill) updated(tab, {url: 'https://online-edu.mirea.ru/my/'});
+            }
             return {filled: matches};
           }
           return {};
@@ -47,11 +58,13 @@ function harness(poll, acknowledge = () => ({accepted: true})) {
     },
   };
   vm.runInNewContext(source, context);
-  return {calls, fills, close: tab => {ready.delete(tab); removed(tab);},
+  return {calls, fills, configReads: () => configReads,
+    close: tab => {ready.delete(tab); removed(tab);},
+    loading: tab => updated(tab, {status: 'loading'}),
+    prepare: tab => listener({type: 'mirea-prepare'}, frame(tab, 'protocol/openid-connect/auth'), () => {}),
     watch(tab, nonce, tag) {
       ready.set(tab, nonce);
-      listener({type: 'mirea-watch', nonce, tag}, {frameId: 0, tab: {id: tab},
-        url: 'https://sso.mirea.ru/realms/mirea/login-actions/authenticate'}, () => {});
+      listener({type: 'mirea-watch', nonce, tag}, frame(tab), () => {});
     }};
 }
 
@@ -65,6 +78,7 @@ test('transient bridge failure reconnects and fills without a five-second retry 
   await until(() => h.calls.some(call => call.route === '/ack'));
   assert.equal(polls, 2);
   assert.equal(h.fills.length, 1);
+  assert.equal(h.configReads(), 2);
 });
 
 test('new challenge aborts the old long poll instead of leaving two waiters', async () => {
@@ -114,5 +128,36 @@ test('lost acknowledgement is retried without entering the code twice', async ()
   });
   h.watch(7, 'one', 'A2');
   await until(() => acknowledgements === 2);
+  assert.equal(h.fills.length, 1);
+});
+
+test('a late loading event does not cancel an already listening code form', async () => {
+  let release;
+  const h = harness((_body, signal) => new Promise((resolve, reject) => {
+    release = resolve;
+    signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true});
+  }));
+  h.watch(7, 'current', 'A2');
+  await until(() => !!release);
+  h.loading(7);
+  release({code: '123456', receipt: 'r'});
+  await until(() => h.calls.some(call => call.route === '/ack'));
+  assert.equal(h.fills.length, 1);
+});
+
+test('preparing a verified navigation loads pairing once without registering a waiter', async () => {
+  const h = harness(() => ({code: '123456', receipt: 'r'}));
+  h.prepare(7);
+  await until(() => h.configReads() === 1);
+  assert.deepEqual(h.calls, []);
+  h.watch(7, 'current', 'A2');
+  await until(() => h.calls.some(call => call.route === '/ack'));
+  assert.equal(h.configReads(), 1);
+});
+
+test('a form that submits immediately still acknowledges a completed fill', async () => {
+  const h = harness(() => ({code: '123456', receipt: 'r'}), undefined, {navigateOnFill: true});
+  h.watch(7, 'current', 'A2');
+  await until(() => h.calls.some(call => call.route === '/ack'));
   assert.equal(h.fills.length, 1);
 });

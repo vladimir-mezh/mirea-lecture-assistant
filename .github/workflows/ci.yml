@@ -28,4 +28,4 @@ jobs:
       - name: Tests
         run: pytest -q
       - name: Browser extension tests
-        run: node --test tests/browser_extension.test.cjs
+        run: node --test tests/browser_extension.test.cjs tests/fast_code_worker.test.cjs
