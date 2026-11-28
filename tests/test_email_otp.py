@@ -265,6 +265,8 @@ class FakeMailbox:
         self.list_rows = list(list_rows)
         self.selected = None
         self.searches = []
+        self.commands = []
+        self.header_uid_after_literal = False
 
     def __call__(self, *_args, **_kwargs):
         return self
@@ -286,10 +288,28 @@ class FakeMailbox:
         return "OK", [str(len(self.folders[name])).encode()]
 
     def uid(self, command, *args):
+        self.commands.append((command, *args))
         letters = self.folders[self.selected]
         if command == "search":
             self.searches.append((self.selected, args[1:]))
             return "OK", [b" ".join(str(uid).encode() for uid, _raw in letters)]
+        if args[1] == "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])":
+            first, last = map(int, args[0].split(":"))
+            rows = []
+            for seq, (uid, raw) in enumerate(letters, 1):
+                if first <= uid <= last:
+                    header = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                    prefix = b"%d (UID %d BODY[HEADER.FIELDS (FROM SUBJECT)] {%d}" % (
+                        seq,
+                        uid,
+                        len(header),
+                    )
+                    tail = b")"
+                    if self.header_uid_after_literal:
+                        prefix = prefix.replace(b"UID %d " % uid, b"")
+                        tail = b" UID %d)" % uid
+                    rows.extend([(prefix, header), tail])
+            return "OK", rows or [None]
         wanted = int(args[0])
         for uid, raw in letters:
             if uid == wanted:
@@ -334,6 +354,132 @@ def test_search_can_read_a_new_code_without_reselecting_the_inbox(monkeypatch):
     monkeypatch.setattr(mailbox, "select", unexpected_select)
     result = ImapOtpReader()._poll(mailbox, ["INBOX"], now, 40, set(), {}, inbox_selected=True)
     assert result == "123456"
+    assert mailbox.searches == [("INBOX", ("UID 41:*",))]
+
+
+@pytest.mark.parametrize("uid_after_literal", [False, True])
+def test_a_standard_login_subject_uses_one_imap_request_and_matches_the_challenge(
+    uid_after_literal,
+):
+    now = datetime.now(UTC)
+    letters = [
+        (
+            uid,
+            raw_letter(
+                f"From: РТУ МИРЭА <sso@mirea.ru>\n"
+                f"Subject: {value} – ваш код #{tag} для входа в учетную запись РТУ МИРЭА"
+            ),
+        )
+        for uid, value, tag in [(41, "012345", "A2"), (42, "654321", "B3")]
+    ]
+    mailbox = FakeMailbox({"INBOX": letters})
+    mailbox.header_uid_after_literal = uid_after_literal
+    mailbox.select("INBOX", readonly=True)
+    checked = set()
+
+    result = ImapOtpReader()._poll(
+        mailbox,
+        ["INBOX"],
+        now,
+        40,
+        checked,
+        {},
+        sign_in_only=True,
+        tag="A2",
+        inbox_selected=True,
+        prefer_inbox_headers=True,
+    )
+
+    assert result == "012345"
+    assert result.tag == "A2"
+    assert checked == {("INBOX", b"41"), ("INBOX", b"42")}
+    assert mailbox.commands == [("fetch", "41:70", "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")]
+
+
+def test_a_code_only_in_the_body_uses_the_full_message_without_another_search():
+    now = datetime.now(UTC)
+    letter = raw_letter(
+        "From: sso@mirea.ru\nSubject: Ваш код #A2 для входа",
+        "Введите код 123456 (#A2) для входа в учётную запись.".encode(),
+    )
+    mailbox = FakeMailbox({"INBOX": [(41, letter)]})
+    mailbox.select("INBOX", readonly=True)
+
+    result = ImapOtpReader()._poll(
+        mailbox,
+        ["INBOX"],
+        now,
+        40,
+        set(),
+        {},
+        sign_in_only=True,
+        inbox_selected=True,
+        prefer_inbox_headers=True,
+    )
+
+    assert result == "123456"
+    assert result.tag == "A2"
+    assert mailbox.commands == [
+        ("fetch", "41:70", "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])"),
+        ("fetch", b"41", "(BODY.PEEK[])"),
+    ]
+
+
+def test_a_large_uid_gap_is_still_found_by_the_periodic_full_scan():
+    now = datetime.now(UTC)
+    letter = raw_letter("From: sso@mirea.ru\nSubject: 123456 - sign-in code")
+    mailbox = FakeMailbox({"INBOX": [(100, letter)]})
+    mailbox.select("INBOX", readonly=True)
+    reader = ImapOtpReader()
+    checked = set()
+
+    assert (
+        reader._poll(
+            mailbox,
+            ["INBOX"],
+            now,
+            40,
+            checked,
+            {},
+            sign_in_only=True,
+            inbox_selected=True,
+            prefer_inbox_headers=True,
+        )
+        is None
+    )
+    assert checked == set()
+    assert reader._poll(mailbox, ["INBOX"], now, 40, checked, {}, sign_in_only=True) == "123456"
+    assert mailbox.searches == [("INBOX", ("UID 41:*",))]
+
+
+@pytest.mark.parametrize("response", [("NO", [None]), ("OK", [(b"missing UID", b"")])])
+def test_a_rejected_or_unrecognized_header_fetch_falls_back_to_search(monkeypatch, response):
+    now = datetime.now(UTC)
+    letter = raw_letter("From: sso@mirea.ru\nSubject: 123456 - sign-in code")
+    mailbox = FakeMailbox({"INBOX": [(41, letter)]})
+    mailbox.select("INBOX", readonly=True)
+    original = mailbox.uid
+
+    def fetch(command, *args):
+        if command == "fetch" and args[0] == "41:70":
+            return response
+        return original(command, *args)
+
+    monkeypatch.setattr(mailbox, "uid", fetch)
+    assert (
+        ImapOtpReader()._poll(
+            mailbox,
+            ["INBOX"],
+            now,
+            40,
+            set(),
+            {},
+            sign_in_only=True,
+            inbox_selected=True,
+            prefer_inbox_headers=True,
+        )
+        == "123456"
+    )
     assert mailbox.searches == [("INBOX", ("UID 41:*",))]
 
 

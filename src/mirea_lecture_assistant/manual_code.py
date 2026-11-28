@@ -124,6 +124,7 @@ class CodeWatcher:
                         else:
                             fast_pass = 0
                         scan_folders = inbox_folders if fast_pass else folders
+                        reuse_inbox = inbox_selected and bool(fast_pass)
                         search_started = time.perf_counter()
                         code = self.reader._poll(
                             mailbox,
@@ -134,7 +135,8 @@ class CodeWatcher:
                             {},
                             False,
                             sign_in_only=True,
-                            inbox_selected=inbox_selected and bool(fast_pass),
+                            inbox_selected=reuse_inbox,
+                            prefer_inbox_headers=reuse_inbox and self.account.provider == "gmail",
                         )
                         inbox_selected = len(scan_folders) == 1
                         # Letters below the newest one seen need no second look.

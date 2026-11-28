@@ -161,7 +161,13 @@ def test_the_watcher_reports_each_new_code_once_and_sleeps_in_idle(monkeypatch):
     assert idles == [manual_code.IDLE_REFRESH_SECONDS] * 3  # no polling loop in between
     # Only letters about signing in: never a deadline reminder of the СДО.
     assert all(
-        call == (["INBOX"], True, False, {"sign_in_only": True, "inbox_selected": False})
+        call
+        == (
+            ["INBOX"],
+            True,
+            False,
+            {"sign_in_only": True, "inbox_selected": False, "prefer_inbox_headers": False},
+        )
         for call in calls
     )
 
@@ -177,8 +183,16 @@ def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkey
         def latest_uid(self, _account):
             return 40
 
-        def _poll(self, _mailbox, folders, *_args, inbox_selected=False, **_kwargs):
-            searches.append((folders, inbox_selected))
+        def _poll(
+            self,
+            _mailbox,
+            folders,
+            *_args,
+            inbox_selected=False,
+            prefer_inbox_headers=False,
+            **_kwargs,
+        ):
+            searches.append((folders, inbox_selected, prefer_inbox_headers))
             if waiting.is_set() and "Spam" in folders:
                 return "123456"
 
@@ -210,9 +224,9 @@ def test_watcher_reuses_inbox_and_still_checks_junk_when_idle_has_no_push(monkey
     fast_passes = manual_code.ACTIVE_FULL_SCAN_EVERY - 1
     assert delays == [manual_code.ACTIVE_POLL_SECONDS] * fast_passes
     assert searches == [
-        (["INBOX", "Spam"], False),
-        *[(["INBOX"], True)] * fast_passes,
-        (["INBOX", "Spam"], False),
+        (["INBOX", "Spam"], False, False),
+        *[(["INBOX"], True, True)] * fast_passes,
+        (["INBOX", "Spam"], False, False),
     ]
 
 

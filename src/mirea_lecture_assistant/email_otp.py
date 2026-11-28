@@ -9,9 +9,10 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.errors import MessageError
 from email.header import decode_header
 from email.message import Message
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 
 # Whole words only: "промокод AUTUMN2026" and "раскодируйте … 15000" are not codes.
 CONTEXT_CODE = re.compile(
@@ -32,6 +33,11 @@ SIGN_IN_LETTER = re.compile(
 # MIREA marks each code: the page asks for «код (#1F)», the letter says «ваш код #1F».
 # A code is used only where the marks agree; a letter from an earlier attempt is not.
 CODE_TAG = re.compile(r"код\w*\s*\(?\s*#\s*([0-9a-z]{1,6})(?![0-9a-z])", re.IGNORECASE)
+MIREA_OTP_SUBJECT = re.compile(
+    r"([0-9]{6})\s*[-–—]\s*ваш код\s+#\s*([0-9a-z]{1,6})"
+    r"\s+для входа в уч[её]тную запись РТУ МИРЭА",
+    re.IGNORECASE,
+)
 HTML_TAG = re.compile(r"<[^>]+>")
 HTML_NOISE = re.compile(r"<(style|script|head)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
 MIREA_MARKERS = ("mirea", "мирэа")
@@ -43,6 +49,9 @@ FOREIGN_CODE_GRACE_SECONDS = 20
 # RFC 3501 dates need English month names whatever the process locale is.
 IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 LIST_LINE = re.compile(rb'^\((?P<flags>[^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(?P<name>.+)$')
+FETCH_UID = re.compile(rb"\bUID ([0-9]+)\b", re.IGNORECASE)
+IMAP_MAX_UID = (1 << 32) - 1
+INBOX_HEADER_WINDOW = 30
 # Spam folders of providers that do not flag theirs with the \Junk attribute.
 JUNK_NAMES = {"spam", "junk", "junk e-mail", "bulk mail", "&bceepwqwbdw-"}
 log = logging.getLogger(__name__)
@@ -298,6 +307,20 @@ def tags_agree(page_tag: str | None, code: str) -> bool:
     return not (page_tag and letter_tag and page_tag.upper() != letter_tag.upper())
 
 
+def _mirea_subject_code(raw_header: bytes) -> Code | None:
+    """Read the code directly only from MIREA SSO's standard subject."""
+    message = email.message_from_bytes(raw_header)
+    senders = message.get_all("From", [])
+    subjects = message.get_all("Subject", [])
+    if len(senders) != 1 or len(subjects) != 1:
+        return None
+    if parseaddr(_decode_header(senders[0]))[1].casefold() != "sso@mirea.ru":
+        return None
+    subject = " ".join(_decode_header(subjects[0]).split())
+    match = MIREA_OTP_SUBJECT.fullmatch(subject)
+    return _tagged(match[1], match[2].upper()) if match else None
+
+
 def _otp_candidate(
     raw_message: bytes,
     not_before: datetime,
@@ -446,6 +469,48 @@ class ImapOtpReader:
             uids = [uid for uid in uids if int(uid) > after_uid]
         return list(reversed(uids[-30:]))
 
+    @staticmethod
+    def _next_inbox_headers(mailbox, after_uid: int) -> dict[bytes, bytes] | None:
+        """Fetch a small window of fresh UIDs on the already selected INBOX."""
+        upper_uid = min(after_uid + INBOX_HEADER_WINDOW, IMAP_MAX_UID)
+        if not 0 <= after_uid < upper_uid:
+            return None
+        try:
+            status, rows = mailbox.uid(
+                "fetch",
+                f"{after_uid + 1}:{upper_uid}",
+                "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])",
+            )
+        except imaplib.IMAP4.error as exc:
+            if isinstance(exc, imaplib.IMAP4.abort) or _is_authentication_error(exc):
+                raise
+            return None
+        if status != "OK":
+            return None
+        headers = {}
+        response = iter(rows or ())
+        for row in response:
+            if row is None:
+                continue
+            if (
+                not isinstance(row, tuple)
+                or len(row) != 2
+                or not all(isinstance(part, bytes) for part in row)
+            ):
+                return None
+            # imaplib stores the bytes after a literal in a separate item. A
+            # server can put the UID on either side of the header.
+            tail = next(response, None)
+            if not isinstance(tail, bytes) or not tail.endswith(b")"):
+                return None
+            match = FETCH_UID.search(row[0]) or FETCH_UID.search(tail)
+            if not match or not after_uid < int(match[1]) <= upper_uid:
+                return None
+            headers[match[1]] = row[1]
+        if len(headers) == INBOX_HEADER_WINDOW:
+            return None  # a busy mailbox may have newer UIDs beyond the window
+        return dict(sorted(headers.items(), key=lambda item: int(item[0]), reverse=True))
+
     def _poll(
         self,
         mailbox,
@@ -459,20 +524,47 @@ class ImapOtpReader:
         sign_in_only: bool = False,
         tag: str | None = None,
         inbox_selected: bool = False,
+        prefer_inbox_headers: bool = False,
     ) -> str | None:
         for folder in folders:
             # A UID snapshot only exists for the inbox; UIDs differ per folder.
             folder_after = after_uid if folder == "INBOX" else None
-            for uid in self._new_uids(
-                mailbox,
-                folder,
-                not_before,
-                folder_after,
-                select_folder=not (folder == "INBOX" and inbox_selected),
+            headers = None
+            if (
+                sign_in_only
+                and prefer_inbox_headers
+                and inbox_selected
+                and folder_after is not None
             ):
+                headers = self._next_inbox_headers(mailbox, folder_after)
+            uids = (
+                self._new_uids(
+                    mailbox,
+                    folder,
+                    not_before,
+                    folder_after,
+                    select_folder=not (folder == "INBOX" and inbox_selected),
+                )
+                if headers is None
+                else headers
+            )
+            for uid in uids:
                 key = (folder, uid)
                 if key in checked:
                     continue
+                if headers is not None:
+                    try:
+                        code = _mirea_subject_code(headers[uid])
+                    except (LookupError, MessageError, ValueError):
+                        # The normal parser still gets a chance after bad MIME.
+                        code = None
+                    if code is not None:
+                        checked.add(key)
+                        if tags_agree(tag, code):
+                            log.info("email_otp_found_in_subject")
+                            return code
+                        log.info("email_otp_other_attempt_skipped")
+                        continue
                 status, rows = mailbox.uid("fetch", uid, "(BODY.PEEK[])")
                 if status != "OK":
                     continue
